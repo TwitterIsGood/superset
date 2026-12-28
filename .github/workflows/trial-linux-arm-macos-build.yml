@@ -71,9 +71,10 @@ jobs:
             export PATH="${NODE_DIR}/bin:$PATH"
           fi
 
-          if ! command -v bun >/dev/null 2>&1; then
-            echo "Installing Bun"
-            curl -fsSL https://bun.sh/install | bash
+          BUN_VERSION="$(tr -d '[:space:]' < /work/workspace/.bun-version)"
+          if ! command -v bun >/dev/null 2>&1 || [ "$(bun -v)" != "$BUN_VERSION" ]; then
+            echo "Installing Bun ${BUN_VERSION}"
+            curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
             export PATH="$HOME/.bun/bin:$PATH"
           fi
 
