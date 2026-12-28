@@ -1,0 +1,221 @@
+# Experiment: package the Electron macOS desktop app on a Linux ARM runner.
+# This app is electron-builder, not an Xcode project. The iDroid guest is used
+# only as a headless macOS environment for the existing packaging steps.
+name: Trial Linux ARM macOS Desktop Build
+
+on:
+  push:
+    branches:
+      - trial/linux-arm-macos-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64-on-linux-arm:
+    name: Package macOS arm64 via iDroid guest
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+
+    env:
+      DESKTOP_PRODUCTION_WEB_URL: http://bj1.v.lhb.ink:63000
+      DESKTOP_PRODUCTION_API_URL: http://bj1.v.lhb.ink:63001
+      DESKTOP_PRODUCTION_ELECTRIC_URL: http://bj1.v.lhb.ink:63012
+      DESKTOP_PRODUCTION_RELAY_URL: http://bj1.v.lhb.ink:63013
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Report Linux ARM runner
+        run: |
+          set -euo pipefail
+          echo "runner.os=${{ runner.os }} runner.arch=${{ runner.arch }}"
+          uname -a
+          df -h
+          echo "This job does not run xcodebuild against an Xcode project."
+          echo "The Electron app is packaged with electron-builder inside a headless macOS guest."
+
+      - name: Write guest packaging script
+        run: |
+          cat > "$GITHUB_WORKSPACE/.trial-linux-arm-macos-guest.sh" << 'GUEST'
+          #!/bin/bash
+          set -euo pipefail
+
+          echo "=== Headless macOS guest probe ==="
+          uname -a
+          sw_vers || true
+          id
+          echo "HOME=${HOME:-}"
+          df -h
+          if command -v xcodebuild >/dev/null 2>&1; then
+            xcodebuild -version || true
+          else
+            echo "xcodebuild is not on PATH in this guest probe"
+          fi
+          echo "Skipping xcodebuild project compile: this repository is an Electron app."
+
+          export HOME="${HOME:-/var/root}"
+          mkdir -p "$HOME"
+          export PATH="$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+          NODE_VERSION="v22.14.0"
+          NODE_DIR="/tmp/node-${NODE_VERSION}-darwin-arm64"
+          if ! command -v node >/dev/null 2>&1; then
+            echo "Installing Node ${NODE_VERSION} for darwin-arm64"
+            curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-darwin-arm64.tar.gz" \
+              | tar -xz -C /tmp
+          fi
+          if [ -x "${NODE_DIR}/bin/node" ]; then
+            export PATH="${NODE_DIR}/bin:$PATH"
+          fi
+
+          if ! command -v bun >/dev/null 2>&1; then
+            echo "Installing Bun"
+            curl -fsSL https://bun.sh/install | bash
+            export PATH="$HOME/.bun/bin:$PATH"
+          fi
+
+          echo "node=$(command -v node) $(node -v)"
+          echo "bun=$(command -v bun) $(bun -v)"
+          echo "python3=$(command -v python3 || true)"
+
+          cd /work/workspace
+
+          echo "=== Install workspace dependencies ==="
+          bun install --frozen --ignore-scripts --minimum-release-age=0
+
+          cd /work/workspace/apps/desktop
+
+          echo "=== Install desktop native dependencies ==="
+          bun run install:deps
+
+          bun run clean:dev
+          bun run ensure:icons
+
+          echo "=== Compile Electron app for darwin/arm64 ==="
+          export NEXT_PUBLIC_WEB_URL="${NEXT_PUBLIC_WEB_URL:-http://bj1.v.lhb.ink:63000}"
+          export NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:-http://bj1.v.lhb.ink:63001}"
+          export NEXT_PUBLIC_ELECTRIC_URL="${NEXT_PUBLIC_ELECTRIC_URL:-http://bj1.v.lhb.ink:63012}"
+          export RELAY_URL="${RELAY_URL:-http://bj1.v.lhb.ink:63013}"
+          export SUPERSET_WORKSPACE_NAME=superset
+          export TARGET_ARCH=arm64
+          export TARGET_PLATFORM=darwin
+          export DESKTOP_BUNDLE_CLI=true
+          export SENTRY_AUTH_TOKEN=""
+          bun run compile:app
+
+          echo "=== Skip resource-pack build and object-storage upload for this experiment ==="
+          mkdir -p dist/resources/pack-system
+          cp src/resources/pack-system/pack-manifest-index.json dist/resources/pack-system/pack-manifest-index.json
+
+          echo "=== Install darwin arm64 optional dependencies ==="
+          bun install --frozen --ignore-scripts --minimum-release-age=0 --cpu=arm64 --os=darwin
+
+          echo "=== Prepare native runtime modules ==="
+          bun run copy:native-modules
+          bun run validate:native-runtime
+
+          echo "=== Package unsigned/ad-hoc macOS arm64 app ==="
+          unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID || true
+          unset MAC_CERTIFICATE MAC_CERTIFICATE_PASSWORD MAC_APPLE_ID MAC_APPLE_ID_PASSWORD MAC_APPLE_TEAM_ID || true
+          export CSC_IDENTITY_AUTO_DISCOVERY=false
+          export AD_HOC_MAC_CODE_SIGNING=true
+          export ELECTRON_BUILDER_NPM_REBUILD=false
+          export TARGET_ARCH=arm64
+          export TARGET_PLATFORM=darwin
+
+          set +e
+          node ./node_modules/electron-builder/cli.js --publish never --config electron-builder.ts --arm64
+          BUILDER_STATUS=$?
+          set -e
+
+          echo "=== Packaging output ==="
+          ls -la release || true
+          find release -maxdepth 3 \( -name "*.app" -o -name "*.dmg" -o -name "*.zip" \) -print || true
+
+          if [ "$BUILDER_STATUS" -ne 0 ]; then
+            echo "electron-builder default mac targets failed with status ${BUILDER_STATUS}; retrying ZIP-only"
+            node ./node_modules/electron-builder/cli.js --publish never --config electron-builder.ts --mac zip --arm64
+            echo "=== ZIP-only packaging output ==="
+            ls -la release || true
+            find release -maxdepth 3 \( -name "*.app" -o -name "*.dmg" -o -name "*.zip" \) -print || true
+          fi
+
+          APP_DIR=$(find release -maxdepth 2 -name "*.app" -type d | head -1)
+          if [ -z "$APP_DIR" ]; then
+            echo "No .app bundle found in release/"
+            exit 1
+          fi
+          echo "Found app bundle: $APP_DIR"
+
+          if [ ! -f "$APP_DIR/Contents/Resources/app-update.yml" ]; then
+            echo "warning: app-update.yml missing from $APP_DIR/Contents/Resources/"
+          fi
+
+          if command -v codesign >/dev/null 2>&1; then
+            codesign --verify --deep --strict --verbose=2 "$APP_DIR" || echo "warning: codesign verify failed for ad-hoc/unsigned artifact"
+          else
+            echo "codesign is unavailable in the guest; leaving artifact unsigned or as produced by electron-builder"
+          fi
+
+          echo "Skipping runtime launch checks: the guest is headless and has no Mac GUI."
+          GUEST
+          chmod +x "$GITHUB_WORKSPACE/.trial-linux-arm-macos-guest.sh"
+
+      - name: Boot iDroid guest and package the Electron app
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          prepare-swiftpm: "false"
+          toolchain-extras-asset: ""
+          timeout: "10800"
+          command: /bin/bash /work/workspace/.trial-linux-arm-macos-guest.sh
+        env:
+          NEXT_PUBLIC_WEB_URL: ${{ env.DESKTOP_PRODUCTION_WEB_URL }}
+          NEXT_PUBLIC_API_URL: ${{ env.DESKTOP_PRODUCTION_API_URL }}
+          NEXT_PUBLIC_ELECTRIC_URL: ${{ env.DESKTOP_PRODUCTION_ELECTRIC_URL }}
+          RELAY_URL: ${{ env.DESKTOP_PRODUCTION_RELAY_URL }}
+
+      - name: List packaging outputs
+        if: always()
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          echo "=== apps/desktop/release ==="
+          ls -la release || true
+          find release -maxdepth 3 \( -name "*.app" -o -name "*.dmg" -o -name "*.zip" -o -name "*-mac.yml" \) -print || true
+
+      - name: Upload macOS DMG artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trial-linux-arm-mac-arm64-dmg
+          path: apps/desktop/release/*.dmg
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload macOS ZIP artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trial-linux-arm-mac-arm64-zip
+          path: apps/desktop/release/*.zip
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload macOS app bundle
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trial-linux-arm-mac-arm64-app
+          path: apps/desktop/release/**/*.app
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Unmount iDroid guest workspace
+        if: always() && steps.idroid.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.idroid.outputs.cleanup }}
+        run: bash "$CLEANUP"
